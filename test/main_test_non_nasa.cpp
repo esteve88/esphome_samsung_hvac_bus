@@ -404,6 +404,41 @@ void test_cmdc0_outdoor_temperature()
     assert(target.last_set_outdoor_temperature_value == -5.0f);
 }
 
+void test_non_nasa_meter_fields()
+{
+    struct MeterTarget : DebugTarget
+    {
+        float raw = -1;
+        float current = -1;
+        void set_custom_sensor(const std::string address, uint16_t key, float value) override
+        {
+            assert(address == "c8");
+            if (key == 0x8D09) raw = value;
+            if (key == 0xF308) current = value;
+        }
+    } target;
+
+    // Recorded transition 00 FB -> 01 0C, plus byte boundaries and shutdown.
+    for (int word : {251, 268, 255, 256, 65535, 0})
+    {
+        auto packet = build_packet(0xc8, 0xf0, 0x8d, [word](std::vector<uint8_t> &data) {
+            data[8] = 178;
+            data[9] = word >> 8;
+            data[10] = word & 0xff;
+        });
+        test_process_data(packet_to_hex(packet), target);
+        assert(target.raw == word);
+    }
+    for (int raw : {26, 3, 0})
+    {
+        auto packet = build_packet(0xc8, 0x00, 0xf3, [raw](std::vector<uint8_t> &data) {
+            data[8] = raw;
+        });
+        test_process_data(packet_to_hex(packet), target);
+        assert(std::abs(target.current - raw / 10.0f) < 0.001f);
+    }
+}
+
 void test_cmd8d_power_energy()
 {
     std::cout << "test_cmd8d_power_energy" << std::endl;
@@ -612,9 +647,9 @@ void test_cmd54_control_ack()
     assert(packet.dst == "d0");
 }
 
-void test_cmdf3_decoded_but_not_processed()
+void test_cmdf3_custom_current()
 {
-    std::cout << "test_cmdf3_decoded_but_not_processed" << std::endl;
+    std::cout << "test_cmdf3_custom_current" << std::endl;
     
     DebugTarget target;
     
@@ -633,7 +668,8 @@ void test_cmdf3_decoded_but_not_processed()
     // Verify address is registered
     assert(target.last_register_address == "c8");
     
-    // Verify NO target methods are called (CmdF3 has no handler in process_non_nasa_packet)
+    // The F3 diagnostic must not overwrite the standard outdoor readings.
+    assert(target.last_custom_sensors.count(0xF308) == 1);
     assert(target.last_set_power_address.empty());
     assert(target.last_set_error_code_address.empty());
     assert(target.last_set_outdoor_temperature_address.empty());
@@ -1958,13 +1994,14 @@ int main(int argc, char *argv[])
     // New tests for sensor features
     test_cmdc0_outdoor_temperature();
     test_cmd8d_power_energy();
+    test_non_nasa_meter_fields();
     test_cmd20_eva_temperatures();
     test_cmdf0_error_code();
     
     // High priority: CmdC6, Cmd54, CmdF3 tests
     test_cmdc6_control_status();
     test_cmd54_control_ack();
-    test_cmdf3_decoded_but_not_processed();
+    test_cmdf3_custom_current();
     
     // Medium priority: CmdC1 and CmdF1 tests
     test_cmdc1_decoded_but_not_processed();

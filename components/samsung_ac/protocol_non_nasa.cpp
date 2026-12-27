@@ -664,7 +664,9 @@ namespace esphome
                 return {DecodeResultType::Processed, 14};
 
             case NonNasaCommand::Cmd8D:
-                // Cmd8D from outdoor unit - contains power/energy data
+                // Preserve both bytes: 00 FB -> 01 0C is 251 -> 268, not a voltage drop.
+                command8D.raw_9_10 = (static_cast<uint16_t>(data[9]) << 8) | data[10];
+                // Legacy mapping retained for compatibility; not a verified mains measurement.
                 // Format: current raw value = data[8], voltage = data[10] * 2
                 //
                 // Power calculation consistency explanation:
@@ -1221,7 +1223,7 @@ namespace esphome
             }
             else if (nonpacket_.cmd == NonNasaCommand::Cmd8D)
             {
-                // Cmd8D comes from the outdoor unit and contains power/energy sensor data
+                target->set_custom_sensor(nonpacket_.src, 0x8D09, nonpacket_.command8D.raw_9_10);
                 // Note: No pending control message check needed here since Cmd8D comes from the
                 // outdoor unit (typically "c8"), while control messages are sent to indoor units.
                 // Outdoor power/energy updates are independent status data and should always be processed.
@@ -1243,6 +1245,11 @@ namespace esphome
                 // Convert from double to float for API (API requires float)
                 float cumulative_energy_wh = static_cast<float>(tracker.accumulated_energy_kwh * 1000.0);
                 target->set_outdoor_cumulative_energy(nonpacket_.src, cumulative_energy_wh);
+            }
+            else if (nonpacket_.cmd == NonNasaCommand::CmdF3)
+            {
+                // Already scaled in decode(); do not apply the legacy Cmd8D current filter.
+                target->set_custom_sensor(nonpacket_.src, 0xF308, nonpacket_.commandF3.inverter_current_a);
             }
             else if (nonpacket_.cmd == NonNasaCommand::CmdF0)
             {

@@ -139,6 +139,7 @@ namespace esphome
 
         struct NonNasaCommand8D // from outdoor unit
         {
+            uint16_t raw_9_10 = 0; // Physical quantity and scale are unknown.
             float inverter_current_a = 0;
             float inverter_voltage_v = 0;
             float inverter_power_w = 0;
