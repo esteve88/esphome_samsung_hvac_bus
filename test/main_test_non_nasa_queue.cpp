@@ -4,6 +4,8 @@
 #include "test_stuff.h"
 #include "../components/samsung_ac/protocol_non_nasa.h"
 
+#include <algorithm>
+
 using namespace std;
 using namespace esphome::samsung_ac;
 
@@ -479,9 +481,152 @@ void test_resend_carries_merged_state()
     assert(resent[0] == second[0]);
 }
 
+static size_t count_registrations(const DebugTarget &target)
+{
+    return std::count_if(target.all_publish_data.begin(), target.all_publish_data.end(), [](const auto &frame) {
+        const auto bytes = hex_to_bytes(frame);
+        return bytes.size() == 14 && bytes[3] == 0xd1;
+    });
+}
+
+static void start_rate_limited_wake(DebugTarget &target)
+{
+    advance(60000); // expire previous registration and cached control state
+    nonnasa_requests.clear();
+    controller_registered = false;
+    indoor_unit_awake = true;
+    non_nasa_keepalive = true;
+    non_nasa_tx_delay_ms = 30;
+    seen = 0;
+    proto()->protocol_update(&target);
+    assert(count_registrations(target) == 1);
+    assert(poll(target).empty()); // outdoor unit accepts the initial registration
+    advance(30);
+    proto()->protocol_update(&target); // finish the empty polling slot before queuing ON
+    advance(970);
+    publish(target, power_request(true));
+    proto()->protocol_update(&target);
+    advance(1100);
+    proto()->protocol_update(&target); // first wake attempt falls in the registration quiet period
+}
+
+static void expect_delayed_on_after_indoor_status(DebugTarget &target)
+{
+    test_process_data(cmd20(23, false, NonNasaMode::Heat), target);
+    advance(10);
+    proto()->protocol_update(&target); // receive status before the next outdoor poll
+    advance(10);
+    assert(poll(target).empty());
+    advance(30);
+    proto()->protocol_update(&target);
+    const auto frames = new_b0_frames(target);
+    assert(frames.size() == 1 && decode_b0(frames.front()).power);
+    test_process_data(cmd54_for(frames.front()), target);
+    assert(nonnasa_requests.empty());
+    non_nasa_tx_delay_ms = 0;
+    non_nasa_keepalive = false;
+}
+
+static void test_rate_limited_wake_retries_when_allowed()
+{
+    DebugTarget target;
+    start_rate_limited_wake(target);
+    for (uint32_t elapsed = 2600; elapsed < 10000; elapsed += 500)
+    {
+        advance(500);
+        assert(poll(target).empty()); // outdoor polls, but indoor is still asleep
+        assert(count_registrations(target) == 1); // no extra registration during the quiet period
+    }
+    advance(400);
+    proto()->protocol_update(&target);
+    assert(count_registrations(target) == 2 && "deferred wake registration must be sent before the ON request expires");
+    advance(100);
+    expect_delayed_on_after_indoor_status(target);
+    assert(count_registrations(target) == 2);
+}
+
+static void test_indoor_status_cancels_deferred_wake()
+{
+    DebugTarget target;
+    start_rate_limited_wake(target);
+    advance(500);
+    expect_delayed_on_after_indoor_status(target);
+    assert(count_registrations(target) == 1);
+}
+
+static void test_indoor_status_survives_queue_head_merge()
+{
+    DebugTarget target;
+    start_rate_limited_wake(target);
+    auto on = power_request(true);
+    proto()->publish_request(&target, "01", on);
+    proto()->protocol_update(&target);
+    advance(1100);
+    proto()->protocol_update(&target);
+
+    auto status = hex_to_bytes(cmd20(23, false, NonNasaMode::Heat));
+    status[1] = 0x01;
+    status[12] = checksum(status);
+    test_process_data(bytes_to_hex(status), target);
+    advance(10);
+    publish(target, temp_request(24)); // refresh the head item's age
+    proto()->protocol_update(&target);
+    advance(10);
+    assert(poll(target).empty());
+    advance(30);
+    proto()->protocol_update(&target);
+    const auto frames = new_b0_frames(target);
+    assert(frames.size() == 2 && "fresh indoor status must survive merging a different queued request");
+    assert(decode_b0(frames[0]).power && decode_b0(frames[1]).power);
+    assert(count_registrations(target) == 1);
+    nonnasa_requests.clear();
+    non_nasa_tx_delay_ms = 0;
+    non_nasa_keepalive = false;
+}
+
+static void test_missing_outdoor_polls_retries_even_with_indoor_status()
+{
+    DebugTarget target;
+    start_rate_limited_wake(target);
+    advance(500);
+    test_process_data(cmd20(23, false, NonNasaMode::Heat), target);
+    proto()->protocol_update(&target);
+    assert(count_registrations(target) == 1);
+    advance(7400); // quiet period has elapsed, but no outdoor poll has arrived
+    proto()->protocol_update(&target);
+    assert(count_registrations(target) == 2 && "fresh indoor status does not mean the outdoor is polling");
+    expect_delayed_on_after_indoor_status(target);
+}
+
+static void test_poll_before_deferred_wake_deadline()
+{
+    DebugTarget target;
+    start_rate_limited_wake(target);
+    advance(7880); // 9980 ms since the initial registration
+    test_process_data(cmd20(23, false, NonNasaMode::Heat), target);
+    assert(poll(target).empty()); // C6 schedules B0 for t=10010
+    advance(20); // D1 is now allowed, but the B0 reply is already scheduled
+    proto()->protocol_update(&target);
+    assert(new_b0_frames(target).empty());
+    assert(count_registrations(target) == 1 && "a usable C6 poll must not get a D1 in the B0 slot");
+    advance(10);
+    proto()->protocol_update(&target);
+    const auto frames = new_b0_frames(target);
+    assert(frames.size() == 1 && decode_b0(frames.front()).power);
+    test_process_data(cmd54_for(frames.front()), target);
+    assert(nonnasa_requests.empty());
+    non_nasa_tx_delay_ms = 0;
+    non_nasa_keepalive = false;
+}
+
 int main(int argc, char *argv[])
 {
     at(1000);
+    test_rate_limited_wake_retries_when_allowed();
+    test_indoor_status_cancels_deferred_wake();
+    test_indoor_status_survives_queue_head_merge();
+    test_missing_outdoor_polls_retries_even_with_indoor_status();
+    test_poll_before_deferred_wake_deadline();
     test_scene_single_cycle();
     test_calls_across_cycles_before_send();
     test_call_after_send_with_delayed_ack();

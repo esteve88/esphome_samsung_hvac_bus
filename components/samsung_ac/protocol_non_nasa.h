@@ -252,6 +252,7 @@ namespace esphome
             uint32_t time_sent;
             uint8_t retry_count;
             uint8_t resend_count;
+            bool wake_timeout_handled = false;
         };
 
         extern std::list<NonNasaRequestQueueItem> nonnasa_requests;

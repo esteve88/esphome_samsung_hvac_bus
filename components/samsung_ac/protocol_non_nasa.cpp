@@ -325,6 +325,7 @@ namespace esphome
 
         bool controller_registered = false;
         bool indoor_unit_awake = true;
+        static std::optional<uint32_t> last_indoor_rx_ms_;
 
         uint8_t build_checksum(std::vector<uint8_t> &data)
         {
@@ -1037,8 +1038,9 @@ namespace esphome
             target->register_address(nonpacket_.src);
 
             // Check if we have a message from the indoor unit. If so, we can assume it is awake.
-            if (!indoor_unit_awake && get_address_type(nonpacket_.src) == AddressType::Indoor)
+            if (get_address_type(nonpacket_.src) == AddressType::Indoor)
             {
+                last_indoor_rx_ms_ = millis();
                 indoor_unit_awake = true;
             }
 
@@ -1535,6 +1537,11 @@ namespace esphome
                 }
             }
 
+            // Give an already scheduled control response its turnaround slot before
+            // trying to wake the bus for an unsent request.
+            if (pending_control_tx_ && indoor_unit_awake)
+                return;
+
             // If we have any *unsent* messages in the queue for over 1000ms, it likely means the indoor
             // and/or outdoor unit has gone to sleep due to inactivity. Send a registration request to
             // wake the unit up. Uses try_send_register_controller() to enforce the shared 10-second
@@ -1543,11 +1550,21 @@ namespace esphome
             {
                 if (item.time_sent == 0 && now - item.time > 1000 && item.resend_count == 0 && item.retry_count == 0)
                 {
-                    // Both the outdoor and the indoor unit must be awake before we can send a command
-                    indoor_unit_awake = false;
-                    item.retry_count++;
-                    LOGD("Device is likely sleeping, waking...");
-                    try_send_register_controller(target);
+                    // The first timeout may mark the shared indoor state asleep, but not if a
+                    // valid indoor frame arrived since this request was queued.
+                    if (!item.wake_timeout_handled)
+                    {
+                        item.wake_timeout_handled = true;
+                        if (!last_indoor_rx_ms_ || now - *last_indoor_rx_ms_ > now - item.time)
+                            indoor_unit_awake = false;
+                    }
+                    // A wake attempt blocked by the shared rate limit is still pending.
+                    // Indoor traffic alone does not mean the outdoor unit is polling us.
+                    if (try_send_register_controller(target))
+                    {
+                        item.retry_count++;
+                        LOGD("Device is likely sleeping, wake registration sent");
+                    }
                     break;
                 }
             }
